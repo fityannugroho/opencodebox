@@ -35,9 +35,14 @@ fi
 
 exec {FILTER_FD}<"$FILTER"
 
-BASE_ARGS=(--ro-bind /usr /usr --proc /proc --dev /dev)
+BASE_ARGS=(
+    --ro-bind /usr /usr
+    --symlink usr/lib64 /lib64
+    --proc /proc
+    --dev /dev
+)
 
-PREFLIGHT_ERR="$(bwrap "${BASE_ARGS[@]}" -- /bin/true 2>&1)" || {
+PREFLIGHT_ERR="$(bwrap "${BASE_ARGS[@]}" -- /usr/bin/python3 -c "pass" 2>&1)" || {
     if [[ "$PREFLIGHT_ERR" == *"uid map"* || "$PREFLIGHT_ERR" == *"user namespace"* \
         || "$PREFLIGHT_ERR" == *"Operation not permitted"* || "$PREFLIGHT_ERR" == *"permission"* ]]; then
         echo "SKIP: sandbox unavailable: $PREFLIGHT_ERR"
@@ -48,7 +53,7 @@ PREFLIGHT_ERR="$(bwrap "${BASE_ARGS[@]}" -- /bin/true 2>&1)" || {
 }
 echo "ok: bwrap sandbox runs"
 
-bwrap "${BASE_ARGS[@]}" --seccomp "$FILTER_FD" -- /bin/true
+bwrap "${BASE_ARGS[@]}" --seccomp "$FILTER_FD" -- /usr/bin/python3 -c "pass"
 echo "ok: benign command runs under filter"
 
 if ! bwrap "${BASE_ARGS[@]}" -- "${PROBE[@]}" 2>/dev/null; then
