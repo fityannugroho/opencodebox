@@ -22,6 +22,17 @@ def test_version_reports_opencodebox(launcher):
         assert result.stdout.splitlines()[0] == "opencode v9.9.9-test"
 
 
+SAFE_EXEC_SCRIPT = 'if [ "$1" = true ]; then eval "$(mise activate bash)"; fi; shift; exec "$@"'
+
+
+def assert_safe_exec(command, mise_installed, exec_cmd, *args):
+    assert command[:2] == ["bash", "-c"]
+    assert command[2] == SAFE_EXEC_SCRIPT
+    assert command[3:] == ["--", mise_installed, exec_cmd, *args]
+    # Fixed script means no command/arg interpolation is possible.
+    assert exec_cmd not in command[2]
+
+
 def test_unconditional_mounts(launcher):
     options, command = launcher.captured(launcher.run_launcher())
     for flag in ("--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent"):
@@ -42,8 +53,7 @@ def test_unconditional_mounts(launcher):
     assert has_seq(options, ["--ro-bind-try", "/etc/pki/ca-trust", "/etc/pki/ca-trust"])
     assert has_seq(options, ["--ro-bind-try", "/etc/pki/tls/certs", "/etc/pki/tls/certs"])
     assert has_seq(options, ["--ro-bind", "/etc/alternatives", "/etc/alternatives"])
-    assert command[:2] == ["bash", "-c"]
-    assert command[3:] == ["--"]
+    assert_safe_exec(command, "false", "/opt/opencode/opencode")
 
 
 def test_user_and_project_paths(launcher):
@@ -120,7 +130,40 @@ def test_seccomp_fd_forwarded_when_filter_present(launcher):
 
 def test_passthrough_args_reach_opencode(launcher):
     _, command = launcher.captured(launcher.run_launcher("-s", "session", "run", "prompt"))
-    assert command[3:] == ["--", "-s", "session", "run", "prompt"]
+    assert_safe_exec(command, "false", "/opt/opencode/opencode", "-s", "session", "run", "prompt")
+
+
+def test_exec_overrides_default_command(launcher):
+    _, command = launcher.captured(launcher.run_launcher("--exec", "/bin/bash"))
+    assert_safe_exec(command, "false", "/bin/bash")
+
+
+def test_exec_with_passthrough_args(launcher):
+    _, command = launcher.captured(launcher.run_launcher("--exec", "/bin/bash", "-l"))
+    assert_safe_exec(command, "false", "/bin/bash", "-l")
+
+
+def test_exec_requires_value(launcher):
+    err = launcher.assert_rejected("--exec")
+    assert "requires a command" in err
+
+
+def test_exec_rejects_empty_command(launcher):
+    err = launcher.assert_rejected("--exec", "")
+    assert "must not be empty" in err
+
+
+def test_default_command_is_opencode(launcher):
+    _, command = launcher.captured(launcher.run_launcher())
+    assert_safe_exec(command, "false", "/opt/opencode/opencode")
+
+
+def test_exec_with_binds(launcher):
+    extra = launcher.root / "extra"
+    extra.mkdir()
+    options, command = launcher.captured(launcher.run_launcher("--with", str(extra), "--exec", "/bin/sh"))
+    assert has_seq(options, ["--bind", str(extra), str(extra)])
+    assert_safe_exec(command, "false", "/bin/sh")
 
 
 def test_reject_sensitive_and_bad_binds(launcher):
@@ -150,14 +193,14 @@ def test_shim_launcher_keeps_relative_layout(launcher_shim):
     # of node_modules/.bin must be mounted, not the .bin directory alone.
     options, command = launcher_shim.captured(launcher_shim.run_launcher())
     assert has_seq(options, ["--ro-bind", str(launcher_shim.bin.parent), "/opt/opencode"])
-    assert 'exec "/opt/opencode/.bin/opencode" "$@"' in command[2]
+    assert_safe_exec(command, "false", "/opt/opencode/.bin/opencode")
 
 
 def test_plain_bin_launcher_mount_and_target_unchanged(launcher):
     # Non-.bin layouts must keep the pre-existing mount and exec target.
     options, command = launcher.captured(launcher.run_launcher())
     assert has_seq(options, ["--bind", str(launcher.bin), "/opt/opencode"])
-    assert 'exec "/opt/opencode/opencode" "$@"' in command[2]
+    assert_safe_exec(command, "false", "/opt/opencode/opencode")
 
 
 def test_shim_under_home_falls_back_without_binding_home(tmp_path):
@@ -167,7 +210,7 @@ def test_shim_under_home_falls_back_without_binding_home(tmp_path):
     result = launcher.run_launcher()
     options, command = launcher.captured(result)
     assert has_seq(options, ["--bind", str(launcher.bin), "/opt/opencode"])
-    assert 'exec "/opt/opencode/opencode" "$@"' in command[2]
+    assert_safe_exec(command, "false", "/opt/opencode/opencode")
     assert "Warning" in result.stderr
 
 
@@ -178,7 +221,7 @@ def test_non_node_modules_bin_falls_back(tmp_path):
     result = launcher.run_launcher()
     options, command = launcher.captured(result)
     assert has_seq(options, ["--bind", str(launcher.bin), "/opt/opencode"])
-    assert 'exec "/opt/opencode/opencode" "$@"' in command[2]
+    assert_safe_exec(command, "false", "/opt/opencode/opencode")
     assert "Warning" in result.stderr
 
 
@@ -190,7 +233,7 @@ def test_dot_dot_path_normalised_before_guard(tmp_path):
     result = launcher.run_launcher()
     options, command = launcher.captured(result)
     assert has_seq(options, ["--bind", str(tmp_path / "home/.bin"), "/opt/opencode"])
-    assert 'exec "/opt/opencode/opencode" "$@"' in command[2]
+    assert_safe_exec(command, "false", "/opt/opencode/opencode")
     assert "Warning" in result.stderr
 
 
@@ -421,7 +464,7 @@ def test_isolation_refusals(launcher, args):
 ])
 def test_isolation_allows_server_commands(launcher, args):
     options, command = launcher.captured(launcher.run_launcher(*args))
-    assert command[3:] == ["--", *args]
+    assert_safe_exec(command, "false", "/opt/opencode/opencode", *args)
     # Allowed commands are still isolated: the service registration must stay
     # masked in the config dir and in the state dir.
     overlay_src = str(launcher.home / ".local/share/opencodebox/disabled-service.json")
@@ -436,13 +479,13 @@ def test_isolation_allows_server_commands(launcher, args):
 
 def test_refusal_scanner_flag_values(launcher):
     _, command = launcher.captured(launcher.run_launcher("--prompt", "serve"))
-    assert command[3:] == ["--", "--prompt", "serve"]
+    assert_safe_exec(command, "false", "/opt/opencode/opencode", "--prompt", "serve")
     result = launcher.run_launcher("--session", "x", "pair")
     assert result.returncode == 1
     assert "cannot run in isolation" in result.stderr
     assert not launcher.capture.exists()
     _, command = launcher.captured(launcher.run_launcher("mcp", "add", "f", "--", "--server", "x"))
-    assert command[3:] == ["--", "mcp", "add", "f", "--", "--server", "x"]
+    assert_safe_exec(command, "false", "/opt/opencode/opencode", "mcp", "add", "f", "--", "--server", "x")
 
 
 def test_session_flag_value_is_not_a_subcommand(launcher):
@@ -450,7 +493,7 @@ def test_session_flag_value_is_not_a_subcommand(launcher):
     # mistaken for a subcommand.
     for value in ("pair", "service", "serve", "upgrade"):
         _, command = launcher.captured(launcher.run_launcher("-s", value))
-        assert command[3:] == ["--", "-s", value]
+        assert_safe_exec(command, "false", "/opt/opencode/opencode", "-s", value)
 
 
 def test_config_dir_precedence(launcher):
@@ -513,3 +556,105 @@ def test_help_lists_every_refused_command(launcher):
     assert result.returncode == 0, result.stderr
     missing = [name for name in REFUSED_BY_SCANNER if f"'{name}'" not in result.stdout]
     assert not missing, f"help does not mention refused command(s): {missing}"
+
+
+def test_exec_forwards_args_verbatim_and_preserves_literal_argv(launcher):
+    # COMMAND and args must be passed as argv, never interpolated into script.
+    cmd = "/tmp/odd cmd;echo INJECTED;$(echo pwn);`echo pwn` 'dq' \"sq\" $HOME"
+    args = [
+        "--help", "--version", "--with", "/nope",
+        "--server", "http://127.0.0.1:1",
+        "pair", "serve", "--service", "--stdio",
+        "arg with spaces",
+        "single'quote",
+        'double"quote',
+        "$(echo injected)",
+        "`echo injected`",
+        "$HOME",
+        "semi;colon",
+        "pipe|char",
+    ]
+    _, command = launcher.captured(launcher.run_launcher("--exec", cmd, *args))
+    assert_safe_exec(command, "false", cmd, *args)
+    # Extra safety: dangerous payloads must not appear in the bash -c script.
+    script = command[2]
+    for token in (cmd, "INJECTED", "pwn", "$HOME"):
+        assert token not in script
+
+
+def test_launcher_options_before_exec_still_parsed(launcher):
+    extra = launcher.root / "extra"
+    extra.mkdir()
+    options, command = launcher.captured(
+        launcher.run_launcher("--with", str(extra), "--exec", "/bin/bash", "--help", "--version", "--with", "X")
+    )
+    assert has_seq(options, ["--bind", str(extra), str(extra)])
+    assert_safe_exec(command, "false", "/bin/bash", "--help", "--version", "--with", "X")
+
+
+@pytest.mark.parametrize("args", [
+    ("--exec", "bash", "pair"),
+    ("--exec", "bash", "-c", "pair"),
+    ("--exec", "curl", "--server", "http://127.0.0.1:1"),
+    ("--exec", "mytool", "serve", "--service"),
+    ("--exec", "mytool", "serve", "--stdio"),
+    ("--exec", "mytool", "upgrade"),
+    ("--exec", "mytool", "--server=http://127.0.0.1:1"),
+])
+def test_custom_exec_does_not_apply_opencode_refusal_scanner(launcher, args):
+    options, command = launcher.captured(launcher.run_launcher(*args))
+    assert command[2] == SAFE_EXEC_SCRIPT
+    assert command[3] == "--"
+    assert command[4] == "false"
+    assert command[5] == args[1]
+    assert command[6:] == list(args[2:])
+    # Overlay/masking still applied for custom exec.
+    overlay_src = str(launcher.home / ".local/share/opencodebox/disabled-service.json")
+    state_mask_src = str(launcher.home / ".local/share/opencodebox/masked-service-state.json")
+    config = str(launcher.home / ".config/opencode")
+    state = str(launcher.home / ".local/state/opencode")
+    assert has_seq(options, ["--ro-bind", overlay_src, f"{config}/service.json"])
+    assert has_seq(options, ["--ro-bind", state_mask_src, f"{state}/service.json"])
+
+
+def test_custom_exec_with_opencode_installed_mounts_optencode(launcher):
+    options, command = launcher.captured(launcher.run_launcher("--exec", "/bin/bash"))
+    assert has_seq(options, ["--bind", str(launcher.bin), "/opt/opencode"])
+    assert_safe_exec(command, "false", "/bin/bash")
+
+
+def test_custom_exec_with_shim_opencode_mounts_without_warning(launcher_shim):
+    result = launcher_shim.run_launcher("--exec", "/bin/bash")
+    options, command = launcher_shim.captured(result)
+    assert has_seq(options, ["--ro-bind", str(launcher_shim.bin.parent), "/opt/opencode"])
+    assert_safe_exec(command, "false", "/bin/bash")
+    assert "npm-style shim" not in result.stderr
+
+
+def test_custom_exec_without_opencode_succeeds_and_skips_mount(launcher):
+    (launcher.bin / "opencode").unlink()
+    result = launcher.run_launcher("--exec", "/bin/bash", "-lc", "echo hi")
+    options, command = launcher.captured(result)
+    assert not any("/opt/opencode" in str(x) for x in options)
+    assert_safe_exec(command, "false", "/bin/bash", "-lc", "echo hi")
+
+
+def test_default_without_opencode_fails_with_existing_error(launcher):
+    (launcher.bin / "opencode").unlink()
+    result = launcher.run_launcher()
+    assert result.returncode == 1
+    assert "Error: opencode is not installed or not in PATH." in result.stderr
+    assert not launcher.capture.exists()
+
+
+def test_custom_exec_without_opencode_keeps_overlay_masking(launcher):
+    (launcher.bin / "opencode").unlink()
+    options, _ = launcher.captured(launcher.run_launcher("--exec", "/bin/bash"))
+    overlay_src = str(launcher.home / ".local/share/opencodebox/disabled-service.json")
+    state_mask_src = str(launcher.home / ".local/share/opencodebox/masked-service-state.json")
+    config = str(launcher.home / ".config/opencode")
+    state = str(launcher.home / ".local/state/opencode")
+    assert has_seq(options, ["--ro-bind", overlay_src, f"{config}/service.json"])
+    assert has_seq(options, ["--ro-bind", overlay_src, f"{config}/service-local.json"])
+    assert has_seq(options, ["--ro-bind", overlay_src, f"{config}/service-prod.json"])
+    assert has_seq(options, ["--ro-bind", state_mask_src, f"{state}/service.json"])
