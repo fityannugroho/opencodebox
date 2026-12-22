@@ -10,6 +10,7 @@ VERSION="0.4.4"
 # Command to run inside the sandbox; empty means the opencode launcher
 # detected later (OPCODE_SANDBOX_PATH) is used.
 EXEC_CMD=""
+CUSTOM_EXEC=false
 
 print_version() {
     local opencode_version
@@ -26,6 +27,7 @@ opencodebox - Run OpenCode inside bubblewrap sandbox
 
 Usage:
   opencodebox [OPTIONS] [OPENCODE_ARGS...]
+  opencodebox [OPTIONS] --exec COMMAND [ARGS...]
 
 Options:
   --with /host[:/sandbox]      Bind host path read-write (sandbox path defaults to host path)
@@ -33,6 +35,13 @@ Options:
   --exec COMMAND               Run COMMAND inside the sandbox instead of opencode
   --version, -v                Show version information
   --help, -h                   Show this help message
+
+Notes:
+  Launcher options must appear before --exec. After COMMAND, all remaining
+  arguments are forwarded verbatim to COMMAND. --exec "" is rejected.
+  With --exec, host opencode is optional and opencode-specific subcommand
+  refusals do not apply; sandbox isolation and config/state service masking
+  still apply.
 
 Isolation:
   OpenCode 2 always runs fully isolated: every command gets a private
@@ -48,6 +57,7 @@ Examples:
   opencodebox --with-ro /etc/hosts
   opencodebox --with ~/another-project1 --with-ro ~/another-project2 serve
   opencodebox --exec /bin/bash
+  opencodebox --exec /bin/bash -lc 'echo hello'
 EOF
     exit 0
 }
@@ -101,8 +111,8 @@ check_prerequisites() {
         missing=1
     fi
 
-    # Check for opencode
-    if ! command -v opencode >/dev/null 2>&1; then
+    # Check for opencode (required only for default opencode mode)
+    if [[ "$CUSTOM_EXEC" != true ]] && ! command -v opencode >/dev/null 2>&1; then
         echo "Error: opencode is not installed or not in PATH." >&2
         echo "" >&2
         echo "Install opencode:" >&2
@@ -262,12 +272,20 @@ while [[ $# -gt 0 ]]; do
         --exec)
             shift
             if [[ $# -eq 0 ]]; then
-                echo "Error: --exec requires a value" >&2
-                echo "Usage: opencodebox --exec /path/to/command [ARGS...]" >&2
+                echo "Error: --exec requires a command" >&2
+                echo "Usage: opencodebox --exec COMMAND [ARGS...]" >&2
                 exit 1
             fi
+            if [[ -z "$1" ]]; then
+                echo "Error: --exec command must not be empty" >&2
+                exit 1
+            fi
+            CUSTOM_EXEC=true
             EXEC_CMD="$1"
             shift
+            # Everything after COMMAND is forwarded verbatim to the command.
+            REMAINING_ARGS+=("$@")
+            break
             ;;
         # Pass through all other args to opencode
         *)
@@ -324,56 +342,60 @@ GROUP_NAME="$(id -gn)"
 exec {PASSWD_FD}< <(printf '%s:x:%s:%s:%s:%s:/bin/bash\n' "$USER_NAME" "$USER_ID" "$GROUP_ID" "$USER_NAME" "$HOME")
 exec {GROUP_FD}< <(printf '%s:x:%s:\n' "$GROUP_NAME" "$GROUP_ID")
 
-# Restore remaining args for opencode
+# Restore remaining args for the target command
 set -- "${REMAINING_ARGS[@]}"
 # OpenCode v2 isolation: the server must always run inside the sandbox.
 # Refuse commands that would attach to, manage, or register a host service.
-_iso_subcommand=""
-_iso_skip_next=0
-_iso_serve_service=0
-_iso_serve_stdio=0
-for _iso_tok in "$@"; do
-    if [[ $_iso_skip_next -eq 1 ]]; then _iso_skip_next=0; continue; fi
-    case "$_iso_tok" in
-        --) break ;;
-        --server|--server=*)
-            echo "Error: '--server' cannot run in isolation: it connects to a server outside the sandbox. Run the command with 'opencode' on the host instead." >&2
+# This scanner applies only to default opencode mode; custom --exec commands
+# receive their args verbatim and are not interpreted as opencode subcommands.
+if [[ "$CUSTOM_EXEC" != true ]]; then
+    _iso_subcommand=""
+    _iso_skip_next=0
+    _iso_serve_service=0
+    _iso_serve_stdio=0
+    for _iso_tok in "$@"; do
+        if [[ $_iso_skip_next -eq 1 ]]; then _iso_skip_next=0; continue; fi
+        case "$_iso_tok" in
+            --) break ;;
+            --server|--server=*)
+                echo "Error: '--server' cannot run in isolation: it connects to a server outside the sandbox. Run the command with 'opencode' on the host instead." >&2
+                exit 1 ;;
+            --session|--prompt|-s) _iso_skip_next=1 ;;
+            --service|--service=*) _iso_serve_service=1 ;;
+            --stdio|--stdio=*) _iso_serve_stdio=1 ;;
+            -*) ;;
+            *)
+                if [[ -z "$_iso_subcommand" ]]; then
+                    case "$_iso_tok" in
+                        upgrade|update|uninstall|acp|api|debug|auth|mcp|plugin|models|stats|mini|run|session|service|reload|pair|serve)
+                            _iso_subcommand="$_iso_tok" ;;
+                    esac
+                fi ;;
+        esac
+    done
+    unset _iso_tok
+    case "$_iso_subcommand" in
+        pair)
+            echo "Error: 'pair' cannot run in isolation: it requires the background service. Use 'opencodebox serve --port N' and open the printed URL in your browser instead." >&2
             exit 1 ;;
-        --session|--prompt|-s) _iso_skip_next=1 ;;
-        --service|--service=*) _iso_serve_service=1 ;;
-        --stdio|--stdio=*) _iso_serve_stdio=1 ;;
-        -*) ;;
-        *)
-            if [[ -z "$_iso_subcommand" ]]; then
-                case "$_iso_tok" in
-                    upgrade|update|uninstall|acp|api|debug|auth|mcp|plugin|models|stats|mini|run|session|service|reload|pair|serve)
-                        _iso_subcommand="$_iso_tok" ;;
-                esac
+        service)
+            echo "Error: 'service' cannot run in isolation: it manages the host background service. Run 'opencode service ...' on the host instead." >&2
+            exit 1 ;;
+        upgrade|update|uninstall)
+            echo "Error: '$_iso_subcommand' cannot run in isolation: it modifies the host installation. Run 'opencode $_iso_subcommand' on the host instead." >&2
+            exit 1 ;;
+        serve)
+            if [[ $_iso_serve_service -eq 1 ]]; then
+                echo "Error: 'serve --service' cannot run in isolation: it registers a background service that would die with the sandbox. Drop '--service' to run the server in the foreground." >&2
+                exit 1
+            fi
+            if [[ $_iso_serve_stdio -eq 1 ]]; then
+                echo "Error: 'serve --stdio' cannot run in isolation: it is an internal server mode. Drop '--stdio' to run the server in the foreground." >&2
+                exit 1
             fi ;;
     esac
-done
-unset _iso_tok
-case "$_iso_subcommand" in
-    pair)
-        echo "Error: 'pair' cannot run in isolation: it requires the background service. Use 'opencodebox serve --port N' and open the printed URL in your browser instead." >&2
-        exit 1 ;;
-    service)
-        echo "Error: 'service' cannot run in isolation: it manages the host background service. Run 'opencode service ...' on the host instead." >&2
-        exit 1 ;;
-    upgrade|update|uninstall)
-        echo "Error: '$_iso_subcommand' cannot run in isolation: it modifies the host installation. Run 'opencode $_iso_subcommand' on the host instead." >&2
-        exit 1 ;;
-    serve)
-        if [[ $_iso_serve_service -eq 1 ]]; then
-            echo "Error: 'serve --service' cannot run in isolation: it registers a background service that would die with the sandbox. Drop '--service' to run the server in the foreground." >&2
-            exit 1
-        fi
-        if [[ $_iso_serve_stdio -eq 1 ]]; then
-            echo "Error: 'serve --stdio' cannot run in isolation: it is an internal server mode. Drop '--stdio' to run the server in the foreground." >&2
-            exit 1
-        fi ;;
-esac
-unset _iso_subcommand _iso_skip_next _iso_serve_service _iso_serve_stdio
+    unset _iso_subcommand _iso_skip_next _iso_serve_service _iso_serve_stdio
+fi
 
 # Prevent running from sensitive directories (but not for --help/--version which already exited)
 if is_sensitive_path "$PROJECT_DIR"; then
@@ -403,32 +425,42 @@ fi
 AGENTS_DIR="$HOME/.agents"
 CACHE_DIR="$HOME/.cache/opencode"
 
-# Locate the opencode launcher. npm-style installs (mise/aube, npm, pnpm, bun)
-# put a shim in a node_modules/.bin directory that execs its target through a
-# path relative to itself (e.g. "$basedir/../.mise/@opencode+cli@<ver>/...").
-# The shim's parent directory must therefore stay visible next to it.
-OPCODE_PATH=$(command -v opencode)
-# Lexical normalisation only (symlinks stay unresolved): PATH entries with "."
-# or ".." must not change what gets mounted or slip past the guard below.
-OPCODE_DIR="$(realpath -ms "$OPCODE_PATH" 2>/dev/null || printf '%s' "$OPCODE_PATH")"
-OPCODE_DIR="${OPCODE_DIR%/*}"
-OPCODE_PARENT="${OPCODE_DIR%/*}"
-OPCODE_BIND_FLAG="--bind"
-OPCODE_ROOT="$OPCODE_DIR"
-OPCODE_LAUNCHER="${OPCODE_PATH##*/}"
-if [[ "${OPCODE_DIR##*/}" == ".bin" ]]; then
-    if [[ "${OPCODE_PARENT##*/}" == "node_modules" ]] && ! is_sensitive_path "$OPCODE_PARENT"; then
-        OPCODE_BIND_FLAG="--ro-bind"
-        OPCODE_ROOT="$OPCODE_PARENT"
-        OPCODE_LAUNCHER="${OPCODE_DIR##*/}/${OPCODE_PATH##*/}"
-    else
-        echo "Warning: $OPCODE_PATH looks like an npm-style shim, but ${OPCODE_PARENT} is not mounted (not node_modules, or sensitive). Unless the shim is self-contained, it will fail with 'not found' (exit 127)." >&2
+# Locate the opencode launcher when needed. Default mode requires opencode and
+# mounts it at /opt/opencode. Custom --exec mode mounts it opportunistically
+# when present (useful for tools that call opencode) but does not require it.
+OPCODE_AVAILABLE=false
+command -v opencode >/dev/null 2>&1 && OPCODE_AVAILABLE=true
+OPCODE_MOUNTED=false
+if [[ "$CUSTOM_EXEC" != true || "$OPCODE_AVAILABLE" == true ]]; then
+    # npm-style installs (mise/aube, npm, pnpm, bun) put a shim in a
+    # node_modules/.bin directory that execs its target through a path relative
+    # to itself. The shim's parent directory must therefore stay visible next to it.
+    OPCODE_PATH=$(command -v opencode)
+    # Lexical normalisation only (symlinks stay unresolved): PATH entries with "."
+    # or ".." must not change what gets mounted or slip past the guard below.
+    OPCODE_DIR="$(realpath -ms "$OPCODE_PATH" 2>/dev/null || printf '%s' "$OPCODE_PATH")"
+    OPCODE_DIR="${OPCODE_DIR%/*}"
+    OPCODE_PARENT="${OPCODE_DIR%/*}"
+    OPCODE_BIND_FLAG="--bind"
+    OPCODE_ROOT="$OPCODE_DIR"
+    OPCODE_LAUNCHER="${OPCODE_PATH##*/}"
+    if [[ "${OPCODE_DIR##*/}" == ".bin" ]]; then
+        if [[ "${OPCODE_PARENT##*/}" == "node_modules" ]] && ! is_sensitive_path "$OPCODE_PARENT"; then
+            OPCODE_BIND_FLAG="--ro-bind"
+            OPCODE_ROOT="$OPCODE_PARENT"
+            OPCODE_LAUNCHER="${OPCODE_DIR##*/}/${OPCODE_PATH##*/}"
+        elif [[ "$CUSTOM_EXEC" != true ]]; then
+            echo "Warning: $OPCODE_PATH looks like an npm-style shim, but ${OPCODE_PARENT} is not mounted (not node_modules, or sensitive). Unless the shim is self-contained, it will fail with 'not found' (exit 127)." >&2
+        fi
     fi
+    OPCODE_SANDBOX_PATH="/opt/opencode/$OPCODE_LAUNCHER"
+    OPCODE_MOUNTED=true
 fi
-OPCODE_SANDBOX_PATH="/opt/opencode/$OPCODE_LAUNCHER"
 
 # --exec overrides the command run inside the sandbox; default is opencode.
-[[ -z "$EXEC_CMD" ]] && EXEC_CMD="$OPCODE_SANDBOX_PATH"
+if [[ "$CUSTOM_EXEC" != true ]]; then
+    EXEC_CMD="$OPCODE_SANDBOX_PATH"
+fi
 
 # bwrap --bind hard-fails if the source is missing; opencode v2 keeps state under
 # ~/.local/state/opencode, which v1 users and fresh hosts may not have created yet.
@@ -527,10 +559,12 @@ declare -a BWRAP_ARGS=(
     # --- Read-Write Bindings ---
     --bind "$PROJECT_DIR" "$PROJECT_DIR"    # Current project (read-write)
     --bind "$APP_DATA" "$APP_DATA"          # OpenCode data (read-write)
-
-    # --- OpenCode Binary ---
-    "$OPCODE_BIND_FLAG" "$OPCODE_ROOT" /opt/opencode
 )
+
+# --- OpenCode Binary ---
+if [[ "$OPCODE_MOUNTED" == true ]]; then
+    BWRAP_ARGS+=("$OPCODE_BIND_FLAG" "$OPCODE_ROOT" /opt/opencode)
+fi
 
 # Private keyring (unmount if present)
 [[ -d "$HOME/.local/share/keyrings" ]] && BWRAP_ARGS+=(--tmpfs "$HOME/.local/share/keyrings")
@@ -703,11 +737,8 @@ shopt -u nullglob
 unset _iso_name _iso_existing _iso_state_existing
 
 # Execute bwrap with all arguments and the target command
-# mise activation runs inside sandbox only if host has mise installed
+# mise activation runs inside sandbox only if host has mise installed.
+# Positional argv handoff avoids interpolating command/user data into the script.
 exec bwrap "${BWRAP_ARGS[@]}" -- \
-    bash -c '
-        if [ "'"$mise_installed"'" = true ]; then
-            eval "$(mise activate bash)"
-        fi
-        exec "'"$EXEC_CMD"'" "$@"
-    ' -- "$@"
+    bash -c 'if [ "$1" = true ]; then eval "$(mise activate bash)"; fi; shift; exec "$@"' -- \
+    "$mise_installed" "$EXEC_CMD" "$@"

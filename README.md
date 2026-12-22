@@ -50,7 +50,7 @@ opencodebox [OPTIONS] [OPENCODE_ARGS...]
 
 - `--with /host[:/sandbox]` - Bind host path read-write to sandbox
 - `--with-ro /host[:/sandbox]` - Bind host path read-only to sandbox
-- `--exec COMMAND` - Run `COMMAND` inside the sandbox instead of `opencode`
+- `--exec COMMAND` - Run `COMMAND` inside the sandbox instead of `opencode`. Launcher options must come before `--exec`; arguments after `COMMAND` are forwarded verbatim. Opencode-specific subcommand refusals do not apply, but sandbox isolation and config/state service masking still apply.
 
 These options allow you to specify additional directories to mount inside the sandbox for read-write or read-only access.
 
